@@ -1,0 +1,41 @@
+name: Bug Report
+description: 反馈程序缺陷、异常行为或协议兼容性问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请确认**不要在日志或截图中泄露任何真实代理密码、API Key、账号凭据或邮箱地址**。
+  - type: input
+    id: version
+    attributes:
+      label: Kestrel 版本 / Commit
+      placeholder: "例如：v1.0.0 或 commit hash"
+    validations:
+      required: true
+  - type: dropdown
+    id: deploy_mode
+    attributes:
+      label: 部署方式
+      options:
+        - Docker Compose（默认纯协议单容器 kestrel）
+        - Docker Compose（混合模式 --profile browser-pool）
+        - Linux 源码构建 / systemd
+        - Windows (build.ps1)
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      placeholder: 清晰描述触发条件、预期结果与实际结果
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志片段
+      render: text
+      placeholder: 粘贴关键错误日志（务必隐藏代理凭据、Token、邮箱与手机号）

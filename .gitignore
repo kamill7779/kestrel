@@ -1,0 +1,27 @@
+# Rust build outputs
+/target
+/dist
+
+# Runtime data & SQLite databases
+/data
+/logs
+*.db
+*.db-shm
+*.db-wal
+*.used
+*.log
+*.bak
+
+# Local secrets & environment files
+.env
+.env.local
+.env.*.local
+
+# Frontend & browser-pool dependencies / builds
+/console/node_modules
+/console/dist
+/browser-pool/node_modules
+
+# OS & editor junk
+.DS_Store
+Thumbs.db

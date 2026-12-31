@@ -1,0 +1,75 @@
+[package]
+name = "kestrel"
+version = "1.0.0"
+edition = "2021"
+description = "High-concurrency pure-protocol Rust automation engine, embedded signing sandbox, and account operations console"
+license = "MIT"
+repository = "https://github.com/kamill7779/kestrel"
+homepage = "https://github.com/kamill7779/kestrel"
+
+[lib]
+name = "kestrel"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "kestrel"
+path = "src/main.rs"
+
+[features]
+# 默认开启最高抗风控特性集（内嵌 QuickJS 隔离沙箱运行时）；需要极简构建时可用 `--no-default-features`。
+default = ["js-runtime"]
+js-runtime = ["dep:rquickjs"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+rand = "0.8"
+rquickjs = { version = "0.15.0", optional = true }
+
+# ── 注册流程骨架（src/flow/**）──────────────────────────────────────────
+# 传输层：wreq（BoringSSL / btls）—— 真 Chrome TLS(JA3/JA4) + HTTP/2 指纹。
+# 钉死到上游 0x676e67/wreq-util main（支持 Chrome152–157 + ML-DSA +
+# Signature Algorithms GREASE + Chromium Trust Anchors）与配套 [patch.crates-io]。
+# 构建需 Rust >= 1.98；Windows 走仓库根的 build.ps1（MSVC + nasm + perl + libclang）。
+wreq = { version = "0.16.1", features = ["cookies", "gzip", "brotli", "deflate", "zstd", "socks", "chromium-roots"] }
+wreq-util = { git = "https://github.com/0x676e67/wreq-util", rev = "5bfc992988d90b4bb6299d15aa656be50e1f512a", features = ["emulation", "emulation-chromium-pki", "tokio-rt"] }
+# 复用 wreq 已链接的同一套 BoringSSL（btls / tokio-btls）+ 内置 Chromium 根证书，
+# 实现零冲突 TLS 栈的原生 IMAPS 收码（如 GMX.CH 账号:授权码）。
+btls = "0.5.6"
+tokio-btls = "0.5.6"
+chromium-roots = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
+uuid = { version = "1", features = ["v4"] }
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+base32 = "0.5"
+rusqlite = { version = "0.32", features = ["bundled"] }
+anyhow = "1"
+tracing = "0.1"
+# CLI 侧日志输出（没有 subscriber 时 tracing 是空操作）
+tracing-subscriber = "0.3"
+dotenvy = "0.15"
+# 代理 userinfo 的 percent-decode（unreserved 之外都编码过）
+percent-encoding = "2"
+
+# ── 内置控制台控制面（src/web/**）────────────────────────────────────────
+axum = "0.8"
+tower-http = { version = "0.6", features = ["fs", "cors", "compression-gzip", "compression-br"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+aes-gcm = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+
+# 与 wreq-util@5bfc992988d90b4bb6299d15aa656be50e1f512a 上游 Cargo.toml 严格对齐的锁仓补丁。
+[patch.crates-io]
+wreq = { git = "https://github.com/0x676e67/wreq", rev = "b4114057bd7d5e0c1880ceab545bf726471de130" }
+btls = { git = "https://github.com/0x676e67/btls", rev = "8879c026b548c25441f83ff58b39d7e22ba1b5b1" }
+btls-sys = { git = "https://github.com/0x676e67/btls", rev = "8879c026b548c25441f83ff58b39d7e22ba1b5b1" }
+tokio-btls = { git = "https://github.com/0x676e67/btls", rev = "8879c026b548c25441f83ff58b39d7e22ba1b5b1" }
+http2 = { git = "https://github.com/0x676e67/http2", rev = "3219d38910c22105ea7fc5464696f26589432e9c" }
+netty = { git = "https://github.com/0x676e67/netty", rev = "314db585d85e7ea9c15535f458e7324b800fc702" }

@@ -1,0 +1,43 @@
+# GitHub Release Notes 自动分类规则（配合 .github/workflows/release.yml 使用）
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+      - duplicate
+      - invalid
+      - wontfix
+    authors:
+      - dependabot
+  categories:
+    - title: "Breaking Changes"
+      labels:
+        - breaking
+        - breaking-change
+    - title: "Features"
+      labels:
+        - feat
+        - enhancement
+        - feature
+    - title: "Bug Fixes"
+      labels:
+        - fix
+        - bug
+    - title: "Console UI / UX"
+      labels:
+        - console
+        - ui
+        - ux
+    - title: "Performance & Anti-Fraud"
+      labels:
+        - perf
+        - protocol
+        - security
+    - title: "Documentation & Chore"
+      labels:
+        - docs
+        - documentation
+        - chore
+        - ci
+    - title: "Other Changes"
+      labels:
+        - "*"

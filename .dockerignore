@@ -1,0 +1,15 @@
+/target
+/.git
+/.env
+/.env.*
+!/.env.example
+/data
+/logs
+/docs
+/backups
+*.db
+*.db-shm
+*.db-wal
+*.log
+/console/node_modules
+/browser-pool/node_modules

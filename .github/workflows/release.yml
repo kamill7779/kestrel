@@ -1,0 +1,108 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  docker:
+    name: Build & Push Container Images (GHCR)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata (kestrel)
+        id: meta-kestrel
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/kestrel
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+
+      - name: Build and push kestrel
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta-kestrel.outputs.tags }}
+          labels: ${{ steps.meta-kestrel.outputs.labels }}
+          build-args: |
+            KESTREL_REPO=${{ github.repository }}
+            KESTREL_GIT_SHA=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Extract metadata (kestrel-browser-pool)
+        id: meta-pool
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/kestrel-browser-pool
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+
+      - name: Build and push kestrel-browser-pool
+        uses: docker/build-push-action@v6
+        with:
+          context: ./browser-pool
+          push: true
+          tags: ${{ steps.meta-pool.outputs.tags }}
+          labels: ${{ steps.meta-pool.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  release-binary:
+    name: Build Linux Release Bundle
+    runs-on: ubuntu-latest
+    needs: [docker]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake nasm perl clang libclang-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+      - name: Build frontend console
+        working-directory: console
+        run: npm ci --no-audit --no-fund && npm run build
+      - name: Build kestrel binary
+        env:
+          KESTREL_REPO: ${{ github.repository }}
+          KESTREL_GIT_SHA: ${{ github.sha }}
+        run: cargo build --release --features js-runtime --bin kestrel
+      - name: Package release tarball
+        run: |
+          mkdir -p dist-pkg/console
+          cp target/release/kestrel dist-pkg/
+          cp -r console/dist dist-pkg/console/dist
+          cp .env.example LICENSE README.md dist-pkg/
+          tar -czf "kestrel-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" -C dist-pkg .
+          sha256sum "kestrel-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" > SHA256SUMS.txt
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            kestrel-${{ github.ref_name }}-linux-x86_64.tar.gz
+            SHA256SUMS.txt

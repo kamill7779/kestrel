@@ -1,0 +1,94 @@
+services:
+  # 主服务（默认单容器纯协议模式）：Rust 协议引擎 + 内嵌 QuickJS 隔离沙箱 + 内置 VM + React 控制台
+  # 全部环境变量支持 KESTREL_* 优先、自动兼容历史 SENTINEL_*
+  kestrel:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: kestrel:latest
+    container_name: kestrel
+    restart: unless-stopped
+    env_file:
+      - path: ./.env
+        required: false
+    environment:
+      KESTREL_ENGINE: "${KESTREL_ENGINE:-${SENTINEL_ENGINE:-auto}}"
+      KESTREL_JS_MEMORY_MB: "${KESTREL_JS_MEMORY_MB:-${SENTINEL_JS_MEMORY_MB:-64}}"
+      KESTREL_JS_TIMEOUT_MS: "${KESTREL_JS_TIMEOUT_MS:-${SENTINEL_JS_TIMEOUT_MS:-12000}}"
+      KESTREL_CONTRACT_STRICT: "${KESTREL_CONTRACT_STRICT:-${SENTINEL_CONTRACT_STRICT:-1}}"
+      KESTREL_EXIT_PREFLIGHT: "${KESTREL_EXIT_PREFLIGHT:-${SENTINEL_EXIT_PREFLIGHT:-enforce}}"
+      KESTREL_PROXY_ASN_CHECK: "${KESTREL_PROXY_ASN_CHECK:-${SENTINEL_PROXY_ASN_CHECK:-1}}"
+      KESTREL_FP_GEO_PROBE: "${KESTREL_FP_GEO_PROBE:-${SENTINEL_FP_GEO_PROBE:-1}}"
+      KESTREL_FP_BROWSER: "${KESTREL_FP_BROWSER:-${SENTINEL_FP_BROWSER:-chrome}}"
+      KESTREL_SIGNIN_STYLE: "${KESTREL_SIGNIN_STYLE:-${SENTINEL_SIGNIN_STYLE:-turb}}"
+      KESTREL_SDK_VERSION: "${KESTREL_SDK_VERSION:-${SENTINEL_SDK_VERSION:-20261031bd56}}"
+      # 默认留空（100% 纯协议零浏览器）；仅在通过 --profile browser-pool 启用外部签名池时按需配置：
+      # KESTREL_BROWSER_URL=http://kestrel-browser-pool:18910
+      KESTREL_BROWSER_URL: "${KESTREL_BROWSER_URL:-${SENTINEL_BROWSER_URL:-}}"
+      KESTREL_BROWSER_FLOWS: "${KESTREL_BROWSER_FLOWS:-${SENTINEL_BROWSER_FLOWS:-}}"
+      KESTREL_BROWSER_TIMEOUT_MS: "${KESTREL_BROWSER_TIMEOUT_MS:-${SENTINEL_BROWSER_TIMEOUT_MS:-30000}}"
+      KESTREL_BROWSER_MAX_CONCURRENCY: "${KESTREL_BROWSER_MAX_CONCURRENCY:-${SENTINEL_BROWSER_MAX_CONCURRENCY:-64}}"
+      KESTREL_BROWSER_API_KEY: "${KESTREL_BROWSER_API_KEY:-${SENTINEL_BROWSER_API_KEY:-}}"
+      KESTREL_TIERED_FAIL_OPEN: "${KESTREL_TIERED_FAIL_OPEN:-${SENTINEL_TIERED_FAIL_OPEN:-1}}"
+      KESTREL_STEP_PAUSE_MIN_MS: "${KESTREL_STEP_PAUSE_MIN_MS:-${SENTINEL_STEP_PAUSE_MIN_MS:-600}}"
+      KESTREL_STEP_PAUSE_MAX_MS: "${KESTREL_STEP_PAUSE_MAX_MS:-${SENTINEL_STEP_PAUSE_MAX_MS:-1600}}"
+      KESTREL_START_INTERVAL_MS: "${KESTREL_START_INTERVAL_MS:-${SENTINEL_START_INTERVAL_MS:-500}}"
+      KESTREL_START_JITTER_MS: "${KESTREL_START_JITTER_MS:-${SENTINEL_START_JITTER_MS:-1500}}"
+      KESTREL_PHONE_RATE_LIMIT_COOLDOWN: "${KESTREL_PHONE_RATE_LIMIT_COOLDOWN:-${SENTINEL_PHONE_RATE_LIMIT_COOLDOWN:-90}}"
+      KESTREL_T_MIN_WARN_LEN: "${KESTREL_T_MIN_WARN_LEN:-${SENTINEL_T_MIN_WARN_LEN:-512}}"
+      KESTREL_SO_MIN_WARN_LEN: "${KESTREL_SO_MIN_WARN_LEN:-${SENTINEL_SO_MIN_WARN_LEN:-200}}"
+      KESTREL_DB_PATH: "/app/data/accounts.db"
+      KESTREL_LOG: "${KESTREL_LOG:-${SENTINEL_LOG:-info}}"
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./console/dist:/app/console/dist:ro
+    ports:
+      - "127.0.0.1:8787:8787"
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # 可选扩展组件：独立常驻 Headful Xvfb Chromium 签名工作池（默认不启动）
+  # 按需启用：在 .env 中设置 KESTREL_BROWSER_URL=http://kestrel-browser-pool:18910
+  # 并执行 docker compose --profile browser-pool up -d --build
+  kestrel-browser-pool:
+    profiles: ["browser-pool"]
+    build:
+      context: ./browser-pool
+      dockerfile: Dockerfile
+      args:
+        BASE_IMAGE: ${KESTREL_BROWSER_BASE_IMAGE:-${SENTINEL_BROWSER_BASE_IMAGE:-node:22-bookworm-slim}}
+    image: kestrel-browser-pool:latest
+    container_name: kestrel-browser-pool
+    restart: unless-stopped
+    shm_size: "4gb"
+    init: true
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "18910"
+      HEADLESS: "false"
+      MAX_CONCURRENCY: "${KESTREL_BROWSER_MAX_CONCURRENCY:-${SENTINEL_BROWSER_MAX_CONCURRENCY:-64}}"
+      BROWSER_INSTANCES: "${KESTREL_BROWSER_INSTANCES:-${SENTINEL_BROWSER_INSTANCES:-8}}"
+      MAX_QUEUE: "${KESTREL_BROWSER_MAX_QUEUE:-${SENTINEL_BROWSER_MAX_QUEUE:-128}}"
+      TOKEN_TIMEOUT_MS: "${KESTREL_BROWSER_TIMEOUT_MS:-${SENTINEL_BROWSER_TIMEOUT_MS:-30000}}"
+      KESTREL_BROWSER_API_KEY: "${KESTREL_BROWSER_API_KEY:-${SENTINEL_BROWSER_API_KEY:-}}"
+    ports:
+      - "127.0.0.1:18910:18910"
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:18910/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s

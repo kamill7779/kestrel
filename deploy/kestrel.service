@@ -1,0 +1,17 @@
+[Unit]
+Description=Kestrel Protocol Engine & Operations Console
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/kestrel
+EnvironmentFile=-/opt/kestrel/.env
+ExecStart=/opt/kestrel/kestrel serve --host 127.0.0.1 --port 8787 --db /opt/kestrel/data/accounts.db --static-dir /opt/kestrel/console/dist
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

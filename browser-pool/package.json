@@ -1,0 +1,13 @@
+{
+  "name": "kestrel-browser-pool",
+  "version": "1.0.0",
+  "description": "Headful Xvfb Chromium signing worker pool for Kestrel high-sensitivity flows",
+  "private": true,
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "puppeteer-core": "^25.16.0"
+  }
+}
