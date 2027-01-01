@@ -560,72 +560,78 @@ fn proxy_from_url(raw: &str) -> Result<wreq::Proxy> {
     Ok(build(&bare)?.basic_auth(user, pass))
 }
 
-/// 代理清单的环境变量名（每行 `host:port:user:pass`，自动兼容 `SENTINEL_PROXY_FILE`）。
+/// 代理清单文件的环境变量名（每行 `host:port:user:pass` 或 URL，可选尾缀 `|权重`，自动兼容 `SENTINEL_PROXY_FILE`）。
 pub const ENV_PROXY_FILE: &str = "KESTREL_PROXY_FILE";
+/// 内联加权代理池的环境变量名（JSON 数组，或换行/分号分隔的多条代理，可选 `|权重|备注`，自动兼容 `SENTINEL_PROXY_POOL`）。
+pub const ENV_PROXY_POOL: &str = "KESTREL_PROXY_POOL";
+/// 单条代理允许的最大权重。
+pub const MAX_PROXY_WEIGHT: u32 = 1000;
 
-/// 代理清单：每行 `host:port:user:pass`，按账号下标轮换。
-///
-/// 规范化后落成 `http://user:pass@host:port`（`user`/`pass` 里的特殊字符做
-/// percent-encode），第 N 个账号用第 `N % len` 行 —— 纯函数式的取模，
-/// 所以天然并发安全（不维护"下一个是谁"的可变状态）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProxyPool {
-    entries: Vec<String>,
-    path: std::path::PathBuf,
+fn default_proxy_weight() -> u32 {
+    1
 }
 
-impl ProxyPool {
-    /// 读文件并逐行规范化；一个有效行都没有就报错（静默直连是最坏的失败模式）。
-    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("读取代理清单失败: {}", path.display()))?;
-        let mut entries = Vec::new();
-        for (i, line) in text.lines().enumerate() {
-            match Self::parse_line(line)
-                .with_context(|| format!("代理清单第 {} 行格式不对", i + 1))?
-            {
-                Some(url) => entries.push(url),
-                None => continue, // 空行 / 注释
-            }
-        }
-        if entries.is_empty() {
-            bail!(
-                "代理清单里没有任何有效行: {}（每行 host:port:user:pass）",
-                path.display()
-            );
-        }
-        debug!(
-            "[http] 代理清单就绪：{} 条（{}）",
-            entries.len(),
-            path.display()
-        );
-        Ok(Self { entries, path })
+fn default_proxy_enabled() -> bool {
+    true
+}
+
+/// 代理池中的一条加权节点（支持 `{country}` / `{region}` / `{sid}` 动态占位符与固定静态代理）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WeightedProxyEntry {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    pub url: String,
+    #[serde(default = "default_proxy_weight")]
+    pub weight: u32,
+    #[serde(default = "default_proxy_enabled")]
+    pub enabled: bool,
+}
+
+impl WeightedProxyEntry {
+    pub fn clamped_weight(&self) -> u32 {
+        self.weight.clamp(1, MAX_PROXY_WEIGHT)
     }
 
-    /// 从可注入读取器解析 `KESTREL_PROXY_FILE`（兼容 `SENTINEL_PROXY_FILE`）；未设置返回 `Ok(None)`。
-    pub fn from_lookup<F>(lookup: &F) -> Result<Option<Self>>
-    where
-        F: Fn(&str) -> Option<String> + ?Sized,
-    {
-        let raw = crate::env_compat::lookup(lookup, "PROXY_FILE");
-        match raw {
-            Some(path) => Ok(Some(Self::load(path)?)),
-            None => Ok(None),
-        }
+    pub fn has_sid(&self) -> bool {
+        self.url.contains(super::SID_PLACEHOLDER)
     }
 
-    /// 解析一行：`host:port` 或 `host:port:user:pass`（也接受带 scheme 的完整 URL）。
-    ///
-    /// 空行 / `#` 注释行返回 `Ok(None)`。
-    pub fn parse_line(line: &str) -> Result<Option<String>> {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            return Ok(None);
-        }
-        if trimmed.contains("://") {
-            return normalize_proxy_url(trimmed).map(Some);
-        }
+    pub fn has_country(&self) -> bool {
+        super::exit_guard::proxy_has_country_placeholder(&self.url)
+    }
+}
+
+const PLACEHOLDER_TOKENS: &[&str] = &[
+    "{sid}",
+    "{country}",
+    "{COUNTRY}",
+    "{region}",
+    "{REGION}",
+    "{country_lower}",
+    "{region_lower}",
+];
+
+/// 校验并规范化可含 `{sid}` / `{country}` / `{region}` 占位符的代理 URL 或 `host:port[:user:pass]`。
+///
+/// 返回规范化后的模板字符串（保留原始占位符供逐账号动态展开，同时对 userinfo 中的非占位符特殊字符做 percent-encode）。
+pub fn normalize_template_proxy_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("代理地址为空");
+    }
+    let looks_like_host_port_colon = {
+        let mut p = trimmed.splitn(4, ':');
+        let h = p.next().unwrap_or("").trim();
+        let port = p.next().unwrap_or("").trim();
+        !h.is_empty() && !h.contains('@') && !port.is_empty() && port.parse::<u16>().is_ok()
+    };
+    let normalized = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else if !looks_like_host_port_colon && trimmed.contains('@') {
+        format!("http://{trimmed}")
+    } else {
         let mut parts = trimmed.splitn(4, ':');
         let host = parts.next().unwrap_or("").trim();
         let port = parts.next().unwrap_or("").trim();
@@ -637,20 +643,234 @@ impl ProxyPool {
         if port.parse::<u16>().is_err() {
             bail!("端口不是合法数字: {trimmed:?}");
         }
-        let url = match (user, pass) {
+        match (user, pass) {
             (Some(user), pass) if !user.is_empty() => {
                 let pass = pass.unwrap_or("");
                 format!(
                     "http://{}:{}@{host}:{port}",
-                    encode_userinfo(user),
-                    encode_userinfo(pass)
+                    encode_userinfo_preserving_placeholders(user),
+                    encode_userinfo_preserving_placeholders(pass)
                 )
             }
             _ => format!("http://{host}:{port}"),
-        };
-        normalize_proxy_url(&url).map(Some)
+        }
+    };
+
+    // 将占位符临时替换为合法字面量以执行严格的 URI 校验，校验通过后返回保留占位符的原模板。
+    let sample = super::exit_guard::render_country_placeholders(
+        &normalized.replace(super::SID_PLACEHOLDER, "test0000"),
+        Some("US"),
+    );
+    normalize_proxy_url(&sample)?;
+    Ok(normalized)
+}
+
+/// 拆分单行代理尾部的可选权重与备注：
+/// * `proxy|5` / `proxy|5|主力住宅`
+/// * `proxy w=5` / `proxy weight=5` / `proxy 5`
+fn split_line_weight_and_label(line: &str) -> (&str, u32, String) {
+    let trimmed = line.trim();
+    if let Some((head, tail)) = trimmed.split_once('|') {
+        let parts: Vec<&str> = tail.splitn(2, '|').collect();
+        if let Some(w_raw) = parts.first().map(|s| s.trim()) {
+            let w_num = w_raw
+                .strip_prefix("w=")
+                .or_else(|| w_raw.strip_prefix("weight="))
+                .unwrap_or(w_raw);
+            if let Ok(w) = w_num.parse::<u32>() {
+                if w >= 1 {
+                    let label = parts
+                        .get(1)
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_default();
+                    return (head.trim(), w.clamp(1, MAX_PROXY_WEIGHT), label);
+                }
+            }
+        }
+    }
+    // 支持空白分隔尾缀：`http://...@host:port w=5` / `weight=5` / `5`
+    let mut toks = trimmed.split_whitespace();
+    if let (Some(first), Some(second)) = (toks.next(), toks.next()) {
+        let w_num = second
+            .strip_prefix("w=")
+            .or_else(|| second.strip_prefix("weight="))
+            .unwrap_or(second);
+        if let Ok(w) = w_num.parse::<u32>() {
+            if w >= 1 {
+                let label = toks.collect::<Vec<_>>().join(" ");
+                return (first.trim(), w.clamp(1, MAX_PROXY_WEIGHT), label);
+            }
+        }
+    }
+    (trimmed, 1, String::new())
+}
+
+/// 平滑加权代理池（支持 Nginx Smooth Weighted Round-Robin 并发调度、主机冷却跳过与模板占位符）。
+///
+/// * 所有通过 `Clone` 派生的配置副本共享同一个并发安全 SWRR 调度游标（`Arc<Mutex<Vec<i64>>>`），
+///   保证高并发 worker 严格按权重比例平滑交替打散到多条上游通道，不会扎堆压单条通道；
+/// * 兼容原有只读取模接口 [`Self::pick`]（全等权时退化为精确 `index % len`）。
+#[derive(Debug, Clone)]
+pub struct ProxyPool {
+    entries: Vec<String>,
+    items: Vec<WeightedProxyEntry>,
+    path: std::path::PathBuf,
+    scheduler: Arc<Mutex<Vec<i64>>>,
+}
+
+impl PartialEq for ProxyPool {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries && self.items == other.items && self.path == other.path
+    }
+}
+
+impl Eq for ProxyPool {}
+
+impl ProxyPool {
+    /// 由带权条目构造代理池（至少需要 1 条 `enabled == true` 且非空有效条目）。
+    pub fn from_weighted_entries(
+        raw_items: Vec<WeightedProxyEntry>,
+        source_label: impl Into<std::path::PathBuf>,
+    ) -> Result<Self> {
+        let mut items = Vec::with_capacity(raw_items.len());
+        let mut entries = Vec::new();
+        for (idx, mut item) in raw_items.into_iter().enumerate() {
+            item.url = normalize_template_proxy_url(&item.url)
+                .with_context(|| format!("代理池第 {} 条格式无效", idx + 1))?;
+            item.weight = item.weight.clamp(1, MAX_PROXY_WEIGHT);
+            item.label = item.label.trim().to_string();
+            if item.id.trim().is_empty() {
+                item.id = format!("pool-{}", idx + 1);
+            } else {
+                item.id = item.id.trim().to_string();
+            }
+            if item.enabled {
+                entries.push(item.url.clone());
+            }
+            items.push(item);
+        }
+        if entries.is_empty() {
+            bail!("代理池中没有任何已启用的有效代理条目");
+        }
+        let state_len = items.len();
+        Ok(Self {
+            entries,
+            items,
+            path: source_label.into(),
+            scheduler: Arc::new(Mutex::new(vec![0i64; state_len])),
+        })
     }
 
+    /// 读文件并逐行规范化（支持 `host:port:user:pass`、URL 模板及可选 `|权重|备注`）。
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("读取代理清单失败: {}", path.display()))?;
+        let mut items = Vec::new();
+        for (i, line) in text.lines().enumerate() {
+            match Self::parse_weighted_line(line)
+                .with_context(|| format!("代理清单第 {} 行格式不对", i + 1))?
+            {
+                Some((url, weight, label)) => items.push(WeightedProxyEntry {
+                    id: format!("file-{}", items.len() + 1),
+                    label,
+                    url,
+                    weight,
+                    enabled: true,
+                }),
+                None => continue, // 空行 / 注释
+            }
+        }
+        if items.is_empty() {
+            bail!(
+                "代理清单里没有任何有效行: {}（每行 host:port:user:pass 或 URL，可附 |权重）",
+                path.display()
+            );
+        }
+        let pool = Self::from_weighted_entries(items, path.clone())?;
+        debug!(
+            "[http] 代理清单就绪：{} 条，总权重 {}（{}）",
+            pool.len(),
+            pool.total_weight(),
+            path.display()
+        );
+        Ok(pool)
+    }
+
+    /// 解析内联加权代理池配置（供 `KESTREL_PROXY_POOL` 与批量导入使用）：
+    /// 支持 JSON 数组 `[{"url":..., "weight":5, "label":..., "enabled":true}]`
+    /// 或换行/分号分隔的多行文本 `url|weight|label`。
+    pub fn parse_inline_spec(raw: &str) -> Result<Option<Self>> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if trimmed.starts_with('[') {
+            let parsed: Vec<WeightedProxyEntry> = serde_json::from_str(trimmed)
+                .context("KESTREL_PROXY_POOL JSON 格式无效（期望数组）")?;
+            if parsed.is_empty() {
+                return Ok(None);
+            }
+            return Self::from_weighted_entries(parsed, "<env:proxy_pool>").map(Some);
+        }
+        let mut items = Vec::new();
+        for (i, seg) in trimmed.split(['\n', '\r', ';']).enumerate() {
+            match Self::parse_weighted_line(seg)
+                .with_context(|| format!("代理池第 {} 项格式无效", i + 1))?
+            {
+                Some((url, weight, label)) => items.push(WeightedProxyEntry {
+                    id: format!("env-{}", items.len() + 1),
+                    label,
+                    url,
+                    weight,
+                    enabled: true,
+                }),
+                None => continue,
+            }
+        }
+        if items.is_empty() {
+            return Ok(None);
+        }
+        Self::from_weighted_entries(items, "<env:proxy_pool>").map(Some)
+    }
+
+    /// 从可注入读取器解析代理池：优先 `KESTREL_PROXY_POOL`（兼容 `SENTINEL_PROXY_POOL`），
+    /// 未设置时回退 `KESTREL_PROXY_FILE`（兼容 `SENTINEL_PROXY_FILE`）。
+    pub fn from_lookup<F>(lookup: &F) -> Result<Option<Self>>
+    where
+        F: Fn(&str) -> Option<String> + ?Sized,
+    {
+        if let Some(inline) = crate::env_compat::lookup(lookup, "PROXY_POOL") {
+            if let Some(pool) = Self::parse_inline_spec(&inline)? {
+                return Ok(Some(pool));
+            }
+        }
+        let raw = crate::env_compat::lookup(lookup, "PROXY_FILE");
+        match raw {
+            Some(path) => Ok(Some(Self::load(path)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// 解析一行带可选权重与备注的代理配置：`proxy` / `proxy|权重` / `proxy|权重|备注`。
+    pub fn parse_weighted_line(line: &str) -> Result<Option<(String, u32, String)>> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return Ok(None);
+        }
+        let (raw_proxy, weight, label) = split_line_weight_and_label(trimmed);
+        let url = normalize_template_proxy_url(raw_proxy)?;
+        Ok(Some((url, weight, label)))
+    }
+
+    /// 解析一行：`host:port` 或 `host:port:user:pass`（也接受带 scheme 的完整 URL，支持占位符）。
+    ///
+    /// 空行 / `#` 注释行返回 `Ok(None)`。
+    pub fn parse_line(line: &str) -> Result<Option<String>> {
+        Self::parse_weighted_line(line).map(|opt| opt.map(|(url, _, _)| url))
+    }
+
+    /// 已启用的代理条目数量。
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -663,15 +883,133 @@ impl ProxyPool {
         &self.path
     }
 
-    /// 第 `index` 个账号用第 `index % len` 条代理（并发安全：只读 + 取模）。
-    pub fn pick(&self, index: usize) -> Option<&str> {
-        if self.entries.is_empty() {
-            return None;
-        }
-        Some(self.entries[index % self.entries.len()].as_str())
+    /// 返回所有条目（含未启用条目，用于 UI 展示/单条定位）。
+    pub fn items(&self) -> &[WeightedProxyEntry] {
+        &self.items
     }
 
-    /// 全部条目（日志/计划用，调用方负责脱敏）。
+    /// 返回全部已启用条目的权重总和。
+    pub fn total_weight(&self) -> u64 {
+        self.items
+            .iter()
+            .filter(|i| i.enabled)
+            .map(|i| i.clamped_weight() as u64)
+            .sum()
+    }
+
+    /// 计算某条目的权重占比百分比（未启用时为 `0.0`）。
+    pub fn share_pct(&self, item: &WeightedProxyEntry) -> f64 {
+        if !item.enabled {
+            return 0.0;
+        }
+        let total = self.total_weight();
+        if total == 0 {
+            return 0.0;
+        }
+        ((item.clamped_weight() as f64 / total as f64) * 1000.0).round() / 10.0
+    }
+
+    pub fn find_by_id(&self, id: &str) -> Option<&WeightedProxyEntry> {
+        let needle = id.trim();
+        self.items.iter().find(|i| i.id == needle)
+    }
+
+    pub fn has_sid_placeholder(&self) -> bool {
+        self.items.iter().any(|i| i.enabled && i.has_sid())
+    }
+
+    pub fn has_country_placeholder(&self) -> bool {
+        self.items.iter().any(|i| i.enabled && i.has_country())
+    }
+
+    /// 并发安全的平滑加权轮询（Nginx SWRR）：返回下一个选中节点。
+    pub fn next_weighted(&self) -> Option<&WeightedProxyEntry> {
+        self.next_weighted_filtered(|_| true)
+    }
+
+    /// 带健康过滤器的并发平滑加权轮询（如跳过处于冷却中的故障代理主机）；
+    /// 若所有已启用节点均被过滤，自动兜底放开全部已启用节点避免死锁。
+    pub fn next_weighted_filtered<F>(&self, mut is_allowed: F) -> Option<&WeightedProxyEntry>
+    where
+        F: FnMut(&WeightedProxyEntry) -> bool,
+    {
+        let mut eligible: Vec<usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.enabled && is_allowed(item))
+            .map(|(idx, _)| idx)
+            .collect();
+        if eligible.is_empty() {
+            eligible = self
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| item.enabled)
+                .map(|(idx, _)| idx)
+                .collect();
+        }
+        if eligible.is_empty() {
+            return None;
+        }
+        if eligible.len() == 1 {
+            return self.items.get(eligible[0]);
+        }
+
+        let mut cw = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
+        if cw.len() != self.items.len() {
+            cw.resize(self.items.len(), 0);
+        }
+        let mut total_weight: i64 = 0;
+        let mut best_idx = eligible[0];
+        let mut best_val = i64::MIN;
+        for &idx in &eligible {
+            let w = self.items[idx].clamped_weight() as i64;
+            cw[idx] += w;
+            total_weight += w;
+            if cw[idx] > best_val {
+                best_val = cw[idx];
+                best_idx = idx;
+            }
+        }
+        cw[best_idx] -= total_weight;
+        self.items.get(best_idx)
+    }
+
+    /// 确定性按索引取代理：全等权时退化为精确 `index % len`；带权重时按平滑加权周期序列取第 `index` 位。
+    pub fn pick(&self, index: usize) -> Option<&str> {
+        let active: Vec<&WeightedProxyEntry> = self.items.iter().filter(|i| i.enabled).collect();
+        if active.is_empty() {
+            return None;
+        }
+        if active.iter().all(|i| i.clamped_weight() == active[0].clamped_weight()) {
+            return Some(active[index % active.len()].url.as_str());
+        }
+        let total: usize = active.iter().map(|i| i.clamped_weight() as usize).sum();
+        if total == 0 {
+            return Some(active[0].url.as_str());
+        }
+        let target_step = index % total;
+        let mut cw = vec![0i64; active.len()];
+        let total_i64 = total as i64;
+        let mut chosen = 0usize;
+        for _ in 0..=target_step {
+            let mut best = 0usize;
+            let mut best_val = i64::MIN;
+            for (i, item) in active.iter().enumerate() {
+                cw[i] += item.clamped_weight() as i64;
+                if cw[i] > best_val {
+                    best_val = cw[i];
+                    best = i;
+                }
+            }
+            cw[best] -= total_i64;
+            chosen = best;
+        }
+        Some(active[chosen].url.as_str())
+    }
+
+    /// 全部已启用条目 URL（日志/计划用，调用方负责脱敏）。
     pub fn entries(&self) -> &[String] {
         &self.entries
     }
@@ -687,6 +1025,31 @@ pub fn encode_userinfo(raw: &str) -> String {
             }
             _ => out.push_str(&format!("%{byte:02X}")),
         }
+    }
+    out
+}
+
+/// 对 userinfo 做 percent-encode，同时原样保留 `{sid}` / `{country}` / `{region}` 等已知模板占位符。
+fn encode_userinfo_preserving_placeholders(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        if let Some(tok) = PLACEHOLDER_TOKENS.iter().find(|t| rest.starts_with(**t)) {
+            out.push_str(tok);
+            rest = &rest[tok.len()..];
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        let mut buf = [0u8; 4];
+        for byte in ch.encode_utf8(&mut buf).as_bytes() {
+            match *byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                    out.push(*byte as char)
+                }
+                _ => out.push_str(&format!("%{byte:02X}")),
+            }
+        }
+        rest = &rest[ch.len_utf8()..];
     }
     out
 }

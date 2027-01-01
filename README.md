@@ -39,7 +39,7 @@
 |---|---|
 | **协议栈与跨层指纹契约** | 基于 `wreq` / `btls`（BoringSSL）还原 Chrome 152–157 与 Firefox TLS（JA3/JA4）、HTTP/2 与 Client Hints，配合 7 维跨层契约守卫（`KESTREL_CONTRACT_STRICT`）防止 UA / TLS / 地区 / 时区错配 |
 | **默认纯协议签名引擎** | 默认零外部浏览器单二进制运行：内嵌 QuickJS 隔离沙箱 + 内置 Rust 字节码 VM 直接承接全部 Flow 签发；如需对特定高敏 Flow 启用真浏览器代签，可按需开启可选 `browser-pool` 扩展 |
-| **出口治理与代理隔离** | 支持 `{country}` / `{sid}` 动态模板实现一号一 IP、多国出口自动对齐设备画像、机房 ASN 过滤与 403/429 冷却器 |
+| **加权代理池与出口治理** | 支持多条代理模板的 Nginx 平滑加权轮询（SWRR）并发调度、单条测通与故障主机自动冷却；支持 `{country}` / `{sid}` 一号一 IP、多国出口自动对齐设备画像与机房 ASN 过滤 |
 | **多源邮箱与接码调度** | 统一抽象静态邮箱池（URL / Microsoft Graph / 原生 IMAPS）、Cloudflare Temp 动态邮箱与多接码供应商实时报价轮换 |
 | **一体化控制台与台账** | 单端口 Axum + SSE 实时日志流 + SQLite WAL，内置总览、任务中心、账号台账（测活、资格检测、2FA/邮箱换绑、跨页批处理、导出与回收站）、接码与邮箱管理 |
 | **平滑兼容升级** | 原生使用 `KESTREL_*` 环境变量前缀，同时在核心代码与 Docker Compose 中自动向后兼容历史 `SENTINEL_*` 变量与既有 SQLite 数据 |

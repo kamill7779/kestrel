@@ -1845,3 +1845,128 @@ fn export_debouncer_flushes_first_then_batches_and_flushes_on_end() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn weighted_proxy_pool_smooth_rr_placeholders_env_and_cooldown() {
+    // 1) 多格式带权重与占位符解析，占位符绝不被 percent-encode 破坏
+    let (u1, w1, l1) = http::ProxyPool::parse_weighted_line(
+        "geo1.example.com:3010:user-region-{country}-sid-{sid}:p@ss|5|主力住宅",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        u1,
+        "http://user-region-{country}-sid-{sid}:p%40ss@geo1.example.com:3010"
+    );
+    assert_eq!(w1, 5);
+    assert_eq!(l1, "主力住宅");
+
+    let (u2, w2, l2) = http::ProxyPool::parse_weighted_line(
+        "socks5h://u2-region-{region}-sid-{sid}:pass2@geo2.example.com:1080 w=3 备用通道",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        u2,
+        "socks5h://u2-region-{region}-sid-{sid}:pass2@geo2.example.com:1080"
+    );
+    assert_eq!(w2, 3);
+    assert_eq!(l2, "备用通道");
+
+    // 2) Nginx 平滑加权轮询（5:3:2）—— 10 次恰好命中 5/3/2 且不会连续扎堆同一节点
+    let pool = http::ProxyPool::from_weighted_entries(
+        vec![
+            http::WeightedProxyEntry {
+                id: "a".into(),
+                label: "A".into(),
+                url: "http://ua-region-{country}-sid-{sid}:pa@a.example.invalid:3010".into(),
+                weight: 5,
+                enabled: true,
+            },
+            http::WeightedProxyEntry {
+                id: "b".into(),
+                label: "B".into(),
+                url: "http://ub-region-{country}-sid-{sid}:pb@b.example.invalid:3010".into(),
+                weight: 3,
+                enabled: true,
+            },
+            http::WeightedProxyEntry {
+                id: "c".into(),
+                label: "C".into(),
+                url: "http://uc-region-{country}-sid-{sid}:pc@c.example.invalid:3010".into(),
+                weight: 2,
+                enabled: true,
+            },
+            http::WeightedProxyEntry {
+                id: "disabled".into(),
+                label: "Off".into(),
+                url: "http://off:pass@off.example.invalid:3010".into(),
+                weight: 100,
+                enabled: false,
+            },
+        ],
+        "<test>",
+    )
+    .unwrap();
+    assert_eq!(pool.len(), 3);
+    assert_eq!(pool.total_weight(), 10);
+
+    // 克隆模拟多并发 worker 共享同一游标
+    let worker_a = pool.clone();
+    let worker_b = pool.clone();
+    let mut seq = Vec::new();
+    for i in 0..10 {
+        let p = if i % 2 == 0 { &worker_a } else { &worker_b };
+        seq.push(p.next_weighted().unwrap().id.clone());
+    }
+    assert_eq!(seq.iter().filter(|x| x.as_str() == "a").count(), 5);
+    assert_eq!(seq.iter().filter(|x| x.as_str() == "b").count(), 3);
+    assert_eq!(seq.iter().filter(|x| x.as_str() == "c").count(), 2);
+    assert!(!seq.iter().any(|x| x == "disabled"), "禁用节点不得参与轮询");
+    // 平滑性校验：绝不会出现连续 3 次全是 "a"
+    for win in seq.windows(3) {
+        assert!(
+            !(win[0] == "a" && win[1] == "a" && win[2] == "a"),
+            "SWRR 应打散流量而非连续扎堆: {seq:?}"
+        );
+    }
+
+    // 3) 环境变量 KESTREL_PROXY_POOL + 并发多条模板各自展开 {country}/{sid} 且不串凭据
+    let mut cfg = RegisterConfig::from_lookup(lookup_from(&[
+        (
+            "KESTREL_PROXY_POOL",
+            "http://u1-region-{country}-sid-{sid}:p1@p1.example.invalid:3010|2|主;\
+             http://u2-region-{country}-sid-{sid}:p2@p2.example.invalid:3010|1|备",
+        ),
+        ("KESTREL_PROXY_COUNTRIES", "DE"),
+        ("KESTREL_LIVE_REGISTER", "1"),
+    ]))
+    .unwrap();
+    assert!(cfg.proxy.is_none(), "显式 KESTREL_PROXY_POOL 应启用池模式");
+    assert!(cfg.proxy_pool.is_some());
+    assert!(cfg.proxy_random_country_active(), "池中含 {{country}} 应自动启用国家路由");
+    cfg.fp_country = Some("DE".into());
+
+    let mut seen_hosts = Vec::new();
+    for slot in 0..6 {
+        let clone = cfg.clone();
+        let expanded = clone.proxy_for_account(slot).unwrap();
+        assert!(!expanded.contains('{'), "展开后不得残留占位符: {expanded}");
+        assert!(expanded.contains("region-DE-sid-"), "应正确注入 DE 国家码: {expanded}");
+        if expanded.contains("@p1.example.invalid") {
+            assert!(expanded.contains("u1-region-DE-sid-"), "节点 1 凭据不得被覆盖");
+            seen_hosts.push("p1");
+        } else {
+            assert!(expanded.contains("u2-region-DE-sid-"), "节点 2 凭据不得被覆盖");
+            seen_hosts.push("p2");
+        }
+    }
+    assert_eq!(seen_hosts.iter().filter(|h| **h == "p1").count(), 4);
+    assert_eq!(seen_hosts.iter().filter(|h| **h == "p2").count(), 2);
+
+    // 4) 主机冷却自动跳过，全冷却时兜底不死锁
+    let only_b = pool.next_weighted_filtered(|item| item.id != "a" && item.id != "c").unwrap();
+    assert_eq!(only_b.id, "b");
+    let fallback_all = pool.next_weighted_filtered(|_| false);
+    assert!(fallback_all.is_some(), "全部被过滤时必须优雅兜底而非返回 None");
+}

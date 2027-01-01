@@ -81,6 +81,7 @@ pub struct AppState {
     read_pool: Arc<std::sync::Mutex<Vec<store::Store>>>,
     short_cache: Arc<std::sync::Mutex<ShortCache>>,
     version_cache: Arc<crate::version::VersionCache>,
+    proxy_pool_cache: Arc<std::sync::Mutex<Option<(String, http::ProxyPool)>>>,
 }
 
 impl AppState {
@@ -185,6 +186,7 @@ async fn static_cache_middleware(req: Request<axum::body::Body>, next: Next) -> 
 
 // ─────────────────────────── 错误响应统一封装 ───────────────────────────
 
+#[derive(Debug)]
 struct ApiError {
     status: StatusCode,
     message: String,
@@ -515,8 +517,10 @@ struct UpdateConfigReq {
 
 #[derive(Debug, Deserialize, Default)]
 struct TestProxyReq {
-    /// 可选临时待测代理地址；为空则测当前生效代理。
+    /// 可选临时待测代理地址；为空则测当前生效代理（池模式下按加权轮询抽测下一条）。
     proxy_url: Option<String>,
+    /// 可选指定代理池条目 ID（精准测试单条节点）。
+    pool_item_id: Option<String>,
 }
 
 // ─────────────────────────── 路由处理函数 ───────────────────────────
@@ -3439,7 +3443,257 @@ const PROXY_SETTING_KEYS: &[&str] = &[
     "proxy_sid_template",
     "sms_proxy_url",
     "mailbox_proxy_url",
+    "proxy_pool",
 ];
+
+const IMPORT_CURRENT_MAIN_SENTINEL: &str = "__IMPORT_CURRENT_MAIN__";
+const MAX_PROXY_POOL_ITEMS: usize = 200;
+
+fn default_stored_proxy_weight() -> u32 {
+    1
+}
+
+fn default_stored_proxy_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredProxyPoolItem {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default = "default_stored_proxy_weight")]
+    weight: u32,
+    #[serde(default = "default_stored_proxy_enabled")]
+    enabled: bool,
+}
+
+fn parse_stored_proxy_pool(raw: &HashMap<String, String>) -> Vec<StoredProxyPoolItem> {
+    let Some(val) = raw.get("proxy_pool") else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<StoredProxyPoolItem>>(val).unwrap_or_default()
+}
+
+fn validate_proxy_pool_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("代理地址不能为空");
+    }
+    if trimmed.starts_with("env:") {
+        let name = trimmed.trim_start_matches("env:").trim();
+        if name.is_empty() {
+            bail!("env: 引用不能为空");
+        }
+        return Ok(format!("env:{name}"));
+    }
+    http::normalize_template_proxy_url(trimmed).with_context(|| {
+        "代理格式无效（支持 http/https/socks5/socks5h URL 或 host:port[:user:pass]，可含 {sid}/{country}）"
+    })
+}
+
+fn build_or_reuse_proxy_pool(
+    state: &AppState,
+    stored_items: &[StoredProxyPoolItem],
+) -> Option<http::ProxyPool> {
+    let mut resolved_items = Vec::new();
+    let mut sig = String::new();
+    for (idx, item) in stored_items.iter().enumerate() {
+        let Some(url) = resolve_proxy_value(&item.url) else {
+            continue;
+        };
+        let weight = item.weight.clamp(1, http::MAX_PROXY_WEIGHT);
+        let id = if item.id.trim().is_empty() {
+            format!("pool-{}", idx + 1)
+        } else {
+            item.id.trim().to_string()
+        };
+        sig.push_str(&id);
+        sig.push('|');
+        sig.push_str(&url);
+        sig.push('|');
+        sig.push_str(&weight.to_string());
+        sig.push('|');
+        sig.push(if item.enabled { '1' } else { '0' });
+        sig.push('\n');
+        resolved_items.push(http::WeightedProxyEntry {
+            id,
+            label: item.label.trim().to_string(),
+            url,
+            weight,
+            enabled: item.enabled,
+        });
+    }
+    if !resolved_items.iter().any(|i| i.enabled) {
+        return None;
+    }
+    if let Ok(guard) = state.proxy_pool_cache.lock() {
+        if let Some((ref cached_sig, ref cached_pool)) = *guard {
+            if cached_sig == &sig {
+                return Some(cached_pool.clone());
+            }
+        }
+    }
+    match http::ProxyPool::from_weighted_entries(resolved_items, "<settings:proxy_pool>") {
+        Ok(pool) => {
+            if let Ok(mut guard) = state.proxy_pool_cache.lock() {
+                *guard = Some((sig, pool.clone()));
+            }
+            Some(pool)
+        }
+        Err(err) => {
+            warn!(error = %err, "[config] 解析设置中的 proxy_pool 失败，回退单主代理");
+            None
+        }
+    }
+}
+
+fn describe_proxy_pool(
+    stored_items: &[StoredProxyPoolItem],
+    env_pool: Option<&http::ProxyPool>,
+) -> JsonValue {
+    if !stored_items.is_empty() {
+        let mut total_weight: u64 = 0;
+        let mut enabled_count: usize = 0;
+        let mut has_sid = false;
+        let mut has_country = false;
+
+        struct Prepared<'a> {
+            item: &'a StoredProxyPoolItem,
+            id: String,
+            weight: u32,
+            resolved: Option<String>,
+            encrypted: bool,
+        }
+        let mut prepared = Vec::with_capacity(stored_items.len());
+        for (idx, item) in stored_items.iter().enumerate() {
+            let weight = item.weight.clamp(1, http::MAX_PROXY_WEIGHT);
+            let id = if item.id.trim().is_empty() {
+                format!("pool-{}", idx + 1)
+            } else {
+                item.id.trim().to_string()
+            };
+            let encrypted = item.url.starts_with("enc:v1:");
+            let resolved = resolve_proxy_value(&item.url);
+            if item.enabled && resolved.is_some() {
+                enabled_count += 1;
+                total_weight += weight as u64;
+                if let Some(u) = resolved.as_deref() {
+                    if u.contains("{sid}") {
+                        has_sid = true;
+                    }
+                    if crate::flow::exit_guard::proxy_has_country_placeholder(u) {
+                        has_country = true;
+                    }
+                }
+            }
+            prepared.push(Prepared {
+                item,
+                id,
+                weight,
+                resolved,
+                encrypted,
+            });
+        }
+        let items_json: Vec<JsonValue> = prepared
+            .into_iter()
+            .map(|p| {
+                let share_pct = if p.item.enabled && p.resolved.is_some() && total_weight > 0 {
+                    ((p.weight as f64 / total_weight as f64) * 1000.0).round() / 10.0
+                } else {
+                    0.0
+                };
+                let hint = p
+                    .resolved
+                    .as_deref()
+                    .map(crate::flow::mask_proxy)
+                    .unwrap_or_else(|| "<引用不可解析>".to_string());
+                let item_has_sid = p.resolved.as_deref().map(|u| u.contains("{sid}")).unwrap_or(false);
+                let item_has_country = p
+                    .resolved
+                    .as_deref()
+                    .map(crate::flow::exit_guard::proxy_has_country_placeholder)
+                    .unwrap_or(false);
+                let cooled = p
+                    .resolved
+                    .as_deref()
+                    .map(crate::flow::exit_guard::is_proxy_host_cooled)
+                    .unwrap_or(false);
+                json!({
+                    "id": p.id,
+                    "label": p.item.label.trim(),
+                    "weight": p.weight,
+                    "share_pct": share_pct,
+                    "enabled": p.item.enabled,
+                    "configured": p.resolved.is_some(),
+                    "hint": hint,
+                    "has_sid": item_has_sid,
+                    "has_country": item_has_country,
+                    "encrypted": p.encrypted,
+                    "cooled": cooled,
+                })
+            })
+            .collect();
+        return json!({
+            "active": enabled_count > 0,
+            "source": "settings",
+            "total_count": stored_items.len(),
+            "enabled_count": enabled_count,
+            "total_weight": total_weight,
+            "has_sid": has_sid,
+            "has_country": has_country,
+            "items": items_json,
+        });
+    }
+
+    if let Some(pool) = env_pool {
+        let total_weight = pool.total_weight();
+        let enabled_count = pool.len();
+        let items_json: Vec<JsonValue> = pool
+            .items()
+            .iter()
+            .map(|item| {
+                json!({
+                    "id": item.id,
+                    "label": item.label,
+                    "weight": item.clamped_weight(),
+                    "share_pct": pool.share_pct(item),
+                    "enabled": item.enabled,
+                    "configured": true,
+                    "hint": crate::flow::mask_proxy(&item.url),
+                    "has_sid": item.has_sid(),
+                    "has_country": item.has_country(),
+                    "encrypted": false,
+                    "cooled": crate::flow::exit_guard::is_proxy_host_cooled(&item.url),
+                })
+            })
+            .collect();
+        return json!({
+            "active": enabled_count > 0,
+            "source": "env",
+            "total_count": pool.items().len(),
+            "enabled_count": enabled_count,
+            "total_weight": total_weight,
+            "has_sid": pool.has_sid_placeholder(),
+            "has_country": pool.has_country_placeholder(),
+            "items": items_json,
+        });
+    }
+
+    json!({
+        "active": false,
+        "source": "none",
+        "total_count": 0,
+        "enabled_count": 0,
+        "total_weight": 0,
+        "has_sid": false,
+        "has_country": false,
+        "items": [],
+    })
+}
 
 fn setting_str(raw: &HashMap<String, String>, key: &str) -> Option<String> {
     let val = raw.get(key)?;
@@ -3552,13 +3806,24 @@ fn resolve_effective_cfg(state: &AppState) -> Result<RegisterConfig> {
     // 不得因进程未设置 SENTINEL_LIVE_REGISTER=1 而残留 dry_run=true，导致 pin_account_proxy 被静默跳过。
     cfg.dry_run = false;
     cfg.db_path = state.db_path.clone();
+    let explicit_sid_tpl = setting_str(&raw, "proxy_sid_template").and_then(|s| resolve_proxy_value(&s));
     if let Some(p) = setting_str(&raw, "proxy_url").and_then(|s| resolve_proxy_value(&s)) {
         cfg.proxy = Some(p);
     }
-    if let Some(tpl) = setting_str(&raw, "proxy_sid_template").and_then(|s| resolve_proxy_value(&s)) {
+    if let Some(tpl) = explicit_sid_tpl.clone() {
         cfg.proxy_sid_template = Some(tpl);
     } else if let Some(p) = cfg.proxy.as_ref().filter(|v| v.contains("{sid}")) {
         cfg.proxy_sid_template = Some(p.clone());
+    }
+    let stored_pool = parse_stored_proxy_pool(&raw);
+    if let Some(pool) = build_or_reuse_proxy_pool(state, &stored_pool) {
+        cfg.proxy_pool = Some(pool);
+        // 代理池中存在启用条目时接管主出口，使所有并发槽位按加权轮询调度；
+        // 若显式设置了独立 proxy_sid_template，仅作用于池中的裸 host:port 条目。
+        cfg.proxy = None;
+        if explicit_sid_tpl.is_none() {
+            cfg.proxy_sid_template = None;
+        }
     }
     if let Some(sp) = setting_str(&raw, "sms_proxy_url").and_then(|s| resolve_proxy_value(&s)) {
         cfg.sms_proxy = Some(sp);
@@ -3647,6 +3912,20 @@ async fn get_config(State(state): State<AppState>) -> ApiResult<JsonValue> {
     let tpl_stored = setting_str(&raw, "proxy_sid_template");
     let sms_stored = setting_str(&raw, "sms_proxy_url");
     let mail_stored = setting_str(&raw, "mailbox_proxy_url");
+    let stored_pool = parse_stored_proxy_pool(&raw);
+    let main_desc = describe_proxy(main_stored.as_deref(), state.base_cfg.proxy.as_deref());
+    let pool_desc = describe_proxy_pool(&stored_pool, state.base_cfg.proxy_pool.as_ref());
+    let pool_active = pool_desc.get("active").and_then(|v| v.as_bool()).unwrap_or(false)
+        && (pool_desc.get("source").and_then(|v| v.as_str()) == Some("settings")
+            || main_stored.is_none() && state.base_cfg.proxy.is_none());
+    let main_configured = main_desc.get("configured").and_then(|v| v.as_bool()).unwrap_or(false);
+    let proxy_mode = if pool_active {
+        "pool"
+    } else if main_configured {
+        "single"
+    } else {
+        "none"
+    };
     let proxy_supports_country = resolve_effective_cfg(&state)
         .map(|c| crate::flow::exit_guard::has_country_placeholder(&c))
         .unwrap_or_else(|_| crate::flow::exit_guard::has_country_placeholder(&state.base_cfg));
@@ -3654,7 +3933,9 @@ async fn get_config(State(state): State<AppState>) -> ApiResult<JsonValue> {
     Ok(Json(json!({
         "settings": stored,
         "proxy_status": {
-            "main": describe_proxy(main_stored.as_deref(), state.base_cfg.proxy.as_deref()),
+            "mode": proxy_mode,
+            "pool": pool_desc,
+            "main": main_desc,
             "sid_template": describe_proxy(tpl_stored.as_deref(), state.base_cfg.proxy_sid_template.as_deref()),
             "sms": describe_proxy(sms_stored.as_deref(), sms_env.as_deref()),
             "mailbox": describe_proxy(mail_stored.as_deref(), mail_env.as_deref()),
@@ -3708,6 +3989,7 @@ async fn put_config(
         "proxy_sid_template",
         "sms_proxy_url",
         "mailbox_proxy_url",
+        "proxy_pool",
         "proxy_random_country",
         "proxy_countries",
         "auto_rebind_on_email_otp",
@@ -3717,10 +3999,87 @@ async fn put_config(
         "gmail_fission_cooldown_min_secs",
         "gmail_fission_cooldown_max_secs",
     ];
+    let existing_raw = if req.settings.contains_key("proxy_pool") {
+        state.read_db(|s| s.list_settings()).await?
+    } else {
+        HashMap::new()
+    };
+    let existing_pool_by_id: HashMap<String, StoredProxyPoolItem> = parse_stored_proxy_pool(&existing_raw)
+        .into_iter()
+        .map(|item| (item.id.clone(), item))
+        .collect();
+    let mut pool_changed = false;
     let mut pairs = Vec::new();
     for (k, v) in req.settings {
         if !ALLOWED_KEYS.contains(&k.as_str()) {
             return Err(ApiError::bad_request(format!("不允许的配置项: {k}")));
+        }
+        if k == "proxy_pool" {
+            let incoming: Vec<StoredProxyPoolItem> = serde_json::from_value(v)
+                .map_err(|e| ApiError::bad_request(format!("proxy_pool 格式错误: {e}")))?;
+            if incoming.len() > MAX_PROXY_POOL_ITEMS {
+                return Err(ApiError::bad_request(format!(
+                    "代理池最多支持 {MAX_PROXY_POOL_ITEMS} 条节点"
+                )));
+            }
+            let mut seen_ids = std::collections::HashSet::new();
+            let mut out_items = Vec::with_capacity(incoming.len());
+            for (idx, item) in incoming.into_iter().enumerate() {
+                let mut id = item.id.trim().to_string();
+                if id.is_empty() || !seen_ids.insert(id.clone()) {
+                    loop {
+                        let gen = format!("pp_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+                        if seen_ids.insert(gen.clone()) {
+                            id = gen;
+                            break;
+                        }
+                    }
+                }
+                let raw_url = item.url.trim();
+                let stored_url = if raw_url == IMPORT_CURRENT_MAIN_SENTINEL {
+                    if let Some(existing_main) = setting_str(&existing_raw, "proxy_url") {
+                        existing_main
+                    } else if let Some(env_main) = state
+                        .base_cfg
+                        .proxy
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let validated = validate_proxy_pool_url(env_main)
+                            .map_err(|e| ApiError::bad_request(format!("导入当前主代理失败: {e:#}")))?;
+                        protect_proxy_storage(&validated)
+                            .map_err(|e| ApiError::bad_request(format!("{e:#}")))?
+                    } else {
+                        return Err(ApiError::bad_request("当前未配置可导入的单主代理"));
+                    }
+                } else if raw_url.is_empty() {
+                    let Some(prev) = existing_pool_by_id.get(&id) else {
+                        return Err(ApiError::bad_request(format!(
+                            "代理池第 {} 条缺少代理地址",
+                            idx + 1
+                        )));
+                    };
+                    prev.url.clone()
+                } else {
+                    let validated = validate_proxy_pool_url(raw_url).map_err(|e| {
+                        ApiError::bad_request(format!("代理池第 {} 条格式无效：{e:#}", idx + 1))
+                    })?;
+                    protect_proxy_storage(&validated)
+                        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?
+                };
+                out_items.push(StoredProxyPoolItem {
+                    id,
+                    label: item.label.trim().chars().take(64).collect(),
+                    url: stored_url,
+                    weight: item.weight.clamp(1, http::MAX_PROXY_WEIGHT),
+                    enabled: item.enabled,
+                });
+            }
+            let encoded = serde_json::to_string(&out_items).unwrap_or_else(|_| "[]".to_string());
+            pairs.push((k, encoded));
+            pool_changed = true;
+            continue;
         }
         if PROXY_SETTING_KEYS.contains(&k.as_str()) {
             let Some(raw) = v.as_str().map(str::trim) else {
@@ -3763,6 +4122,9 @@ async fn put_config(
         .into_iter()
         .filter(|k| PROXY_SETTING_KEYS.contains(&k.as_str()))
         .collect();
+    if clears.iter().any(|k| k == "proxy_pool") {
+        pool_changed = true;
+    }
     state
         .db_writer
         .call(move |s| {
@@ -3770,11 +4132,17 @@ async fn put_config(
                 s.set_setting(&k, &v)?;
             }
             for k in clears {
-                s.set_setting(&k, "\"\"")?;
+                let empty_val = if k == "proxy_pool" { "[]" } else { "\"\"" };
+                s.set_setting(&k, empty_val)?;
             }
             Ok(())
         })
         .await?;
+    if pool_changed {
+        if let Ok(mut guard) = state.proxy_pool_cache.lock() {
+            *guard = None;
+        }
+    }
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -3783,12 +4151,57 @@ async fn test_proxy(
     Json(req): Json<TestProxyReq>,
 ) -> ApiResult<JsonValue> {
     let mut cfg = resolve_effective_cfg(&state)?;
+    let mut test_mode = if cfg.proxy_pool.is_some() && cfg.proxy.is_none() {
+        "pool"
+    } else {
+        "single"
+    };
+    let mut picked_item: Option<http::WeightedProxyEntry> = None;
+
     if let Some(raw) = req.proxy_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let validated = validate_proxy_input("proxy_url", raw)
+        let validated = validate_proxy_pool_url(raw)
             .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
-        cfg.proxy = Some(validated);
+        let resolved = resolve_proxy_value(&validated)
+            .ok_or_else(|| ApiError::bad_request("环境变量引用无法解析或为空"))?;
+        cfg.proxy = Some(resolved);
+        cfg.proxy_pool = None;
         cfg.proxy_sid_template = cfg.proxy.as_ref().filter(|v| v.contains("{sid}")).cloned();
+        test_mode = "override";
+    } else if let Some(target_id) = req
+        .pool_item_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let raw_settings = state.read_db(|s| s.list_settings()).await?;
+        let stored_pool = parse_stored_proxy_pool(&raw_settings);
+        let found = stored_pool
+            .iter()
+            .find(|i| i.id == target_id)
+            .and_then(|item| {
+                resolve_proxy_value(&item.url).map(|url| http::WeightedProxyEntry {
+                    id: item.id.clone(),
+                    label: item.label.clone(),
+                    url,
+                    weight: item.weight.clamp(1, http::MAX_PROXY_WEIGHT),
+                    enabled: item.enabled,
+                })
+            })
+            .or_else(|| {
+                state
+                    .base_cfg
+                    .proxy_pool
+                    .as_ref()
+                    .and_then(|p| p.find_by_id(target_id))
+                    .cloned()
+            })
+            .ok_or_else(|| ApiError::bad_request(format!("未找到代理池节点: {target_id}")))?;
+        cfg.proxy = Some(found.url.clone());
+        cfg.proxy_pool = None;
+        picked_item = Some(found);
+        test_mode = "pool_item";
     }
+
     let has_country = crate::flow::exit_guard::has_country_placeholder(&cfg);
     let requested_country = if has_country && cfg.fp_country.is_none() {
         let picked = cfg.pick_random_country(None);
@@ -3798,10 +4211,22 @@ async fn test_proxy(
         cfg.fp_country.clone()
     };
     cfg.proxy_sid_seed = uuid::Uuid::new_v4().simple().to_string();
-    let proxy_url = cfg.proxy_for_account(99_999);
-    let Some(proxy) = proxy_url.filter(|s| !s.trim().is_empty()) else {
-        return Err(ApiError::bad_request("未配置代理，请先填写或保存 proxy_url"));
+    let (proxy, meta_item) = match cfg.proxy_for_account_with_meta(99_999) {
+        Some((p, m)) if !p.trim().is_empty() => (p, m),
+        _ => return Err(ApiError::bad_request("未配置代理，请先填写或保存代理池 / 主代理")),
     };
+    if picked_item.is_none() {
+        picked_item = meta_item;
+    }
+    let has_sid = picked_item
+        .as_ref()
+        .map(http::WeightedProxyEntry::has_sid)
+        .unwrap_or_else(|| cfg.proxy.as_deref().map(|v| v.contains("{sid}")).unwrap_or(false));
+    let item_has_country = picked_item
+        .as_ref()
+        .map(http::WeightedProxyEntry::has_country)
+        .unwrap_or(has_country);
+
     let client = http::Client::build_with_timeout(
         &cfg.user_agent,
         Some(&proxy),
@@ -3830,12 +4255,16 @@ async fn test_proxy(
     }
     Ok(Json(json!({
         "ok": true,
+        "mode": test_mode,
         "egress_ip": ip,
         "loc": loc,
         "requested_country": requested_country.unwrap_or_default(),
         "hint": crate::flow::mask_proxy(&proxy),
-        "has_sid": cfg.proxy.as_deref().map(|v| v.contains("{sid}")).unwrap_or(false),
-        "has_country": has_country,
+        "has_sid": has_sid,
+        "has_country": item_has_country,
+        "pool_item_id": picked_item.as_ref().map(|i| i.id.as_str()).unwrap_or(""),
+        "pool_item_label": picked_item.as_ref().map(|i| i.label.as_str()).unwrap_or(""),
+        "pool_item_weight": picked_item.as_ref().map(http::WeightedProxyEntry::clamped_weight).unwrap_or(0),
     })))
 }
 
@@ -5311,6 +5740,7 @@ pub async fn run_serve(opts: ServeOptions, base_cfg: RegisterConfig) -> Result<(
         read_pool: Arc::new(std::sync::Mutex::new(Vec::new())),
         short_cache: Arc::new(std::sync::Mutex::new(ShortCache::default())),
         version_cache: Arc::new(crate::version::VersionCache::new()),
+        proxy_pool_cache: Arc::new(std::sync::Mutex::new(None)),
     };
 
     let addr: SocketAddr = format!("{}:{}", opts.host, opts.port)
@@ -5360,6 +5790,7 @@ mod web_route_exposure_tests {
             read_pool: Arc::new(std::sync::Mutex::new(Vec::new())),
             short_cache: Arc::new(std::sync::Mutex::new(ShortCache::default())),
             version_cache: Arc::new(crate::version::VersionCache::new()),
+            proxy_pool_cache: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -5563,6 +5994,100 @@ mod web_route_exposure_tests {
         assert_eq!(plan.skipped_fresh_pending_otp, 1);
 
         drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", db_path.display(), suffix));
+        }
+    }
+
+    #[test]
+    fn proxy_pool_put_get_masks_secrets_preserves_urls_and_shares_swrr_across_requests() {
+        let db_path = std::env::temp_dir().join(format!(
+            "sentinel-web-proxy-pool-{}-{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let mut state = test_state(db_path.clone());
+            state.base_cfg.proxy =
+                Some("http://mainuser-region-{country}-sid-{sid}:mainsecret@main.example.invalid:3010".into());
+
+            // 1) 通过 PUT /api/config 保存 2 条节点：第 1 条从当前主代理无明文导入（权重 3），第 2 条新增（权重 1）
+            let mut settings = HashMap::new();
+            settings.insert(
+                "proxy_pool".to_string(),
+                json!([
+                    { "id": "p_main", "label": "主力住宅", "url": IMPORT_CURRENT_MAIN_SENTINEL, "weight": 3, "enabled": true },
+                    { "id": "p_alt", "label": "备用住宅", "url": "alt.example.invalid:3020:altuser-region-{country}-sid-{sid}:altsecret", "weight": 1, "enabled": true }
+                ]),
+            );
+            let Ok(Json(put_res)) = put_config(
+                State(state.clone()),
+                Json(UpdateConfigReq { settings, clear_proxy_keys: vec![] }),
+            )
+            .await
+            else {
+                panic!("put_config proxy_pool 应成功");
+            };
+            assert_eq!(put_res["ok"], true);
+
+            // 2) GET /api/config 必须返回 mode=pool、精确占比且绝不泄露明文凭据
+            let Ok(Json(cfg_json)) = get_config(State(state.clone())).await else {
+                panic!("get_config 应成功");
+            };
+            let raw_text = cfg_json.to_string();
+            assert!(!raw_text.contains("mainsecret") && !raw_text.contains("altsecret"), "不得向前端暴露代理密码");
+            assert!(cfg_json["settings"].get("proxy_pool").is_none(), "settings 不得裸露 proxy_pool");
+            assert_eq!(cfg_json["proxy_status"]["mode"], "pool");
+            assert_eq!(cfg_json["proxy_status"]["pool"]["active"], true);
+            assert_eq!(cfg_json["proxy_status"]["pool"]["total_weight"], 4);
+            assert_eq!(cfg_json["proxy_status"]["pool"]["items"][0]["share_pct"], 75.0);
+            assert_eq!(cfg_json["proxy_status"]["pool"]["items"][1]["share_pct"], 25.0);
+            assert_eq!(cfg_json["defaults"]["proxy_supports_country"], true);
+
+            // 3) 只修改权重（url 留空）必须无损保留原有密文 URL
+            let mut patch = HashMap::new();
+            patch.insert(
+                "proxy_pool".to_string(),
+                json!([
+                    { "id": "p_main", "label": "主力住宅", "url": "", "weight": 2, "enabled": true },
+                    { "id": "p_alt", "label": "备用住宅", "url": "", "weight": 2, "enabled": true }
+                ]),
+            );
+            put_config(
+                State(state.clone()),
+                Json(UpdateConfigReq { settings: patch, clear_proxy_keys: vec![] }),
+            )
+            .await
+            .expect("留空 url 修改权重应成功");
+
+            // 4) 跨多次 resolve_effective_cfg 共享同一个 SWRR 游标（2:2 交替命中）
+            let mut picked_ids = Vec::new();
+            for slot in 0..4 {
+                let eff = resolve_effective_cfg(&state).unwrap();
+                assert!(eff.proxy.is_none(), "池模式生效时应接管单主代理");
+                let (url, meta) = eff.proxy_for_account_with_meta(slot).unwrap();
+                assert!(!url.contains('{'));
+                picked_ids.push(meta.unwrap().id);
+            }
+            assert_eq!(picked_ids, vec!["p_main", "p_alt", "p_main", "p_alt"]);
+
+            // 5) 清空 proxy_pool 后干净回退单主代理模式
+            put_config(
+                State(state.clone()),
+                Json(UpdateConfigReq {
+                    settings: HashMap::new(),
+                    clear_proxy_keys: vec!["proxy_pool".to_string()],
+                }),
+            )
+            .await
+            .expect("清空 proxy_pool 应成功");
+            let Ok(Json(after_clear)) = get_config(State(state.clone())).await else {
+                panic!("get_config 应成功");
+            };
+            assert_eq!(after_clear["proxy_status"]["mode"], "single");
+            assert_eq!(after_clear["proxy_status"]["pool"]["active"], false);
+        });
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{}", db_path.display(), suffix));
         }

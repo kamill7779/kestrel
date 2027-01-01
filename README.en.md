@@ -39,7 +39,7 @@
 |---|---|
 | **TLS & 7-Dim Fingerprint Guard** | Native `wreq` / `btls` (BoringSSL) emulation for Chrome 152–157 & Firefox (JA3/JA4, HTTP/2, Client Hints) with fail-closed cross-layer consistency enforcement (`KESTREL_CONTRACT_STRICT`) |
 | **Pure-Protocol Signing by Default** | Runs zero-browser out of the box via embedded QuickJS isolated sandbox + zero-dependency Rust bytecode VM; an optional Headful Chromium worker pool can still be enabled on demand via `--profile browser-pool` |
-| **Egress Governance** | Sticky per-account `{sid}` & `{country}` proxy templates, automatic geo/timezone alignment, datacenter ASN filtering, and 403/429 cooldown circuits |
+| **Weighted Proxy Pool & Egress Governance** | Multi-template smooth weighted round-robin (SWRR) concurrency dispatch with per-node health probing and host cooldowns, plus `{sid}` / `{country}` geo-aligned sticky exits and datacenter ASN filtering |
 | **Pluggable Mail & SMS** | Unified adapters for SQLite static pools (URL / Microsoft Graph / native IMAPS), Cloudflare Temp Email Workers, and multi-provider dynamic SMS pricing |
 | **Integrated Console** | Single-port Axum control plane + live SSE log stream + SQLite WAL covering Overview, Task Runner, Account Ledger (health checks, qualification probes, 2FA/email rebind, bulk export, trash), SMS & Email management |
 | **Backward Compatibility** | Standard `KESTREL_*` environment prefix with automatic fallback to legacy `SENTINEL_*` variables and existing SQLite databases |

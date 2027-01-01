@@ -5,7 +5,6 @@ edition = "2021"
 description = "High-concurrency pure-protocol Rust automation engine, embedded signing sandbox, and account operations console"
 license = "MIT"
 repository = "https://github.com/kamill7779/kestrel"
-homepage = "https://github.com/kamill7779/kestrel"
 
 [lib]
 name = "kestrel"

@@ -17,6 +17,11 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Main } from '@/components/layout/main'
 import { ConsoleHeader } from '@/components/kestrel/console-header'
+import {
+  poolItemsToDraft,
+  ProxyPoolEditor,
+  type ProxyPoolDraftItem,
+} from '@/components/kestrel/proxy-pool-editor'
 import { versionStatusBadge } from '@/components/kestrel/version-dialog'
 import { useRuntime } from '@/context/runtime-provider'
 import {
@@ -81,6 +86,8 @@ export function SettingsPage() {
   const [emailFile, setEmailFile] = useState('')
 
   const [proxyUrl, setProxyUrl] = useState('')
+  const [proxyPoolDraft, setProxyPoolDraft] = useState<ProxyPoolDraftItem[]>([])
+  const [proxyPoolDirty, setProxyPoolDirty] = useState(false)
   const [proxySidTpl, setProxySidTpl] = useState('')
   const [smsProxyUrl, setSmsProxyUrl] = useState('')
   const [mailboxProxyUrl, setMailboxProxyUrl] = useState('')
@@ -131,7 +138,15 @@ export function SettingsPage() {
         defaultPool
       )
       setProxyCountries(parsedPool)
-      const mainHasCountry = Boolean(res.proxy_status?.main?.has_country)
+      const nextPoolDraft =
+        res.proxy_status?.pool?.source === 'settings'
+          ? poolItemsToDraft(res.proxy_status.pool.items)
+          : []
+      setProxyPoolDraft(nextPoolDraft)
+      setProxyPoolDirty(false)
+      const mainHasCountry = Boolean(
+        res.proxy_status?.main?.has_country || res.proxy_status?.pool?.has_country
+      )
       setProxyRandomCountry(
         s.proxy_random_country !== undefined
           ? Boolean(s.proxy_random_country)
@@ -244,6 +259,7 @@ export function SettingsPage() {
 
   const isDirty =
     (baselineSnapshot !== null && currentSnapshot !== baselineSnapshot) ||
+    proxyPoolDirty ||
     Boolean(proxyUrl.trim() || proxySidTpl.trim() || smsProxyUrl.trim() || mailboxProxyUrl.trim())
 
   useEffect(() => {
@@ -294,6 +310,23 @@ export function SettingsPage() {
         proxy_random_country: proxyRandomCountry,
         proxy_countries: proxyCountries,
       }
+      if (proxyPoolDirty) {
+        const normalizedPool = proxyPoolDraft.map((item, idx) => {
+          const w = parseIntChecked(item.weight, `代理池第 ${idx + 1} 条权重`, 1, 1000)
+          const rawUrl = item.url.trim()
+          if (!item.persisted && !rawUrl) {
+            throw new Error(`代理池第 ${idx + 1} 条（${item.label || '未命名'}）缺少代理地址`)
+          }
+          return {
+            id: item.id,
+            label: item.label.trim(),
+            url: rawUrl,
+            weight: w,
+            enabled: item.enabled,
+          }
+        })
+        payload.proxy_pool = normalizedPool
+      }
     } catch (err) {
       toast.error((err as Error).message)
       return
@@ -307,6 +340,7 @@ export function SettingsPage() {
 
       await kestrelApi.updateConfig(payload)
       setProxyUrl('')
+      setProxyPoolDirty(false)
       setProxySidTpl('')
       setSmsProxyUrl('')
       setMailboxProxyUrl('')
@@ -334,8 +368,12 @@ export function SettingsPage() {
     try {
       const res = await kestrelApi.testProxy(proxyUrl.trim() || undefined)
       const reqNote = res.requested_country ? ` · 抽选 ${res.requested_country}` : ''
+      const poolNote =
+        res.pool_item_id || res.pool_item_label
+          ? `[${res.pool_item_label || res.pool_item_id}${res.pool_item_weight ? ` · 权重 ${res.pool_item_weight}` : ''}] `
+          : ''
       toast.success(
-        `代理连通：出口 IP ${res.egress_ip}（${res.loc || '—'}${reqNote}）${res.has_sid ? '，已启用 {sid} 隔离' : ''}`
+        `${poolNote}代理连通：出口 IP ${res.egress_ip}（${res.loc || '—'}${reqNote}）${res.has_sid ? '，已启用 {sid} 隔离' : ''}`
       )
     } catch (err) {
       toast.error(`代理测试失败：${(err as Error).message}`)
@@ -639,13 +677,40 @@ export function SettingsPage() {
                   onClick={() => void handleTestProxy()}
                 >
                   <Globe className='mr-1.5 size-3.5' />
-                  {testingProxy ? '探测中...' : '测试主代理'}
+                  {testingProxy
+                    ? '探测中...'
+                    : proxyStatus?.mode === 'pool' && !proxyUrl.trim()
+                      ? '轮询测试下一条'
+                      : '测试主代理'}
                 </Button>
               </CardHeader>
               <CardContent className='space-y-4'>
-                <div className='space-y-1.5'>
+                <ProxyPoolEditor
+                  poolStatus={proxyStatus?.pool}
+                  mainConfigured={Boolean(proxyStatus?.main?.configured)}
+                  mainHint={proxyStatus?.main?.hint}
+                  items={proxyPoolDraft}
+                  onChange={(next) => {
+                    setProxyPoolDraft(next)
+                    setProxyPoolDirty(true)
+                  }}
+                  onRequestClear={() =>
+                    setClearProxyTarget({ key: 'proxy_pool', label: '加权代理池' })
+                  }
+                />
+
+                <div className='space-y-1.5 border-t pt-4'>
                   <div className='flex flex-wrap items-center justify-between gap-2'>
-                    <Label htmlFor='cfg-proxy-url'>OpenAI 主代理（注册 / OAuth / 测活 / 换绑共用）</Label>
+                    <div className='flex flex-wrap items-center gap-2'>
+                      <Label htmlFor='cfg-proxy-url'>
+                        OpenAI 单主代理（未启用代理池时的回退通道）
+                      </Label>
+                      {proxyStatus?.mode === 'pool' && (
+                        <Badge variant='outline' className='text-[11px] text-muted-foreground'>
+                          当前由上方加权代理池接管
+                        </Badge>
+                      )}
+                    </div>
                     <div className='flex items-center gap-2'>
                       <ProxyStatusBadge item={proxyStatus?.main} />
                       {proxyStatus?.main.source === 'settings' && (

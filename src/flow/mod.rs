@@ -383,6 +383,16 @@ impl RegisterConfig {
         }
 
         let email_api = email::EmailApiConfig::from_lookup(&lookup)?;
+        // 兼容字段：REG_MAIL_EMAIL_FILE 仅作一次性导入 SQLite `email_pool`（自动识别同名 `.used`）。
+        let email_file = get(email::ENV_EMAIL_FILE).map(PathBuf::from);
+        let mail_allow_insecure = email::allow_insecure_from_lookup(&lookup);
+        let has_inline_proxy_pool = get_compat("PROXY_POOL").is_some();
+        let proxy_pool = http::ProxyPool::from_lookup(&lookup)?;
+        let proxy = if has_inline_proxy_pool && proxy_pool.is_some() {
+            None
+        } else {
+            proxy
+        };
         // 动态代理随机国家池（逗号/空格分隔，如 US,GB,DE,JP）
         let proxy_countries = get_compat("PROXY_COUNTRIES")
             .map(|raw| exit_guard::parse_proxy_country_list(&raw))
@@ -394,7 +404,10 @@ impl RegisterConfig {
         let has_placeholder = proxy.as_deref().is_some_and(exit_guard::proxy_has_country_placeholder)
             || proxy_sid_template
                 .as_deref()
-                .is_some_and(exit_guard::proxy_has_country_placeholder);
+                .is_some_and(exit_guard::proxy_has_country_placeholder)
+            || proxy_pool
+                .as_ref()
+                .is_some_and(http::ProxyPool::has_country_placeholder);
         let proxy_random_country = match get_compat("PROXY_RANDOM_COUNTRY") {
             Some(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
             None => !proxy_countries.is_empty() || (has_placeholder && fp_country.is_none()),
@@ -402,10 +415,6 @@ impl RegisterConfig {
         if proxy_random_country && has_placeholder {
             fp_country = None;
         }
-        // 兼容字段：REG_MAIL_EMAIL_FILE 仅作一次性导入 SQLite `email_pool`（自动识别同名 `.used`）。
-        let email_file = get(email::ENV_EMAIL_FILE).map(PathBuf::from);
-        let mail_allow_insecure = email::allow_insecure_from_lookup(&lookup);
-        let proxy_pool = http::ProxyPool::from_lookup(&lookup)?;
 
         let step_pause_min_ms = parse_compat_u64("STEP_PAUSE_MIN_MS", 450)?.min(60_000);
         let mut step_pause_max_ms = parse_compat_u64("STEP_PAUSE_MAX_MS", 1400)?.min(60_000);
@@ -586,11 +595,30 @@ impl RegisterConfig {
         exit_guard::pick_random_proxy_country(&self.proxy_countries, exclude)
     }
 
-    /// 本次账号要用的代理：`--proxy` / `SENTINEL_PROXY` 优先，其次代理清单轮换。
+    /// 展开单个代理条目（替换 `{country}`/`{region}` 与 `{sid}`；仅裸 `host:port` 套用独立 `proxy_sid_template`）。
+    pub fn expand_proxy_entry(&self, raw: &str, index: usize, country: Option<&str>) -> String {
+        let template = self
+            .proxy_sid_template
+            .as_ref()
+            .map(|t| exit_guard::render_country_placeholders(t, country));
+        let rendered = exit_guard::render_country_placeholders(raw.trim(), country);
+        match &template {
+            Some(tpl) if !contains_sid_placeholder(&rendered) && !rendered.contains('@') => {
+                with_userinfo(&rendered, &render_sid(&self.proxy_sid_seed, tpl, index))
+            }
+            _ => render_sid(&self.proxy_sid_seed, &rendered, index),
+        }
+    }
+
+    /// 本次账号要用的代理及命中的池节点元信息：`(展开后 URL, 可选池节点)`。
     ///
-    /// 配了 sid 模板时，静态来源里的 `{sid}` 会按 `index` 替换成该账号专属 sid
-    /// （一号一 IP）；不带占位符的清单条目原样使用。
-    pub fn proxy_for_account(&self, index: usize) -> Option<String> {
+    /// * 当 `self.proxy` 非空（单主代理或单号已固定本轮出口）时使用 `self.proxy`；
+    /// * 当启用加权 `proxy_pool` 时，按进程内并发共享的平滑加权轮询（Nginx SWRR）选取下一个健康节点，
+    ///   自动避开冷却中的故障代理主机，并各自展开节点自己的 `{country}` / `{sid}` 模板。
+    pub fn proxy_for_account_with_meta(
+        &self,
+        index: usize,
+    ) -> Option<(String, Option<http::WeightedProxyEntry>)> {
         let country = self
             .fp_country
             .clone()
@@ -602,46 +630,21 @@ impl RegisterConfig {
                     .then(|| self.pick_random_country(None))
                     .flatten()
             });
-        let template = self
-            .proxy_sid_template
-            .as_ref()
-            .map(|t| exit_guard::render_country_placeholders(t, country.as_deref()));
         if let Some(raw) = &self.proxy {
             if !raw.trim().is_empty() {
-                let raw_owned = exit_guard::render_country_placeholders(raw.trim(), country.as_deref());
-                let raw = raw_owned.as_str();
-                // 三种写法都认，优先级从高到低：
-                //   1. 凭据里直接带 `{sid}` → 就地替换（`--proxy` 给了完整凭据）
-                //   2. 只给 host:port 但另有模板 → 把模板 userinfo 填进去
-                //   3. 给了完整凭据但没占位 → 用它自己的凭据（显式优先）
-                let out = match &template {
-                    Some(tpl) if !contains_sid_placeholder(raw) && !raw.contains('@') => {
-                        with_userinfo(raw, &render_sid(&self.proxy_sid_seed, tpl, index))
-                    }
-                    _ => render_sid(&self.proxy_sid_seed, raw, index),
-                };
-                return Some(out);
+                return Some((self.expand_proxy_entry(raw, index, country.as_deref()), None));
             }
         }
-        let entry_owned = self.proxy_pool.as_ref().and_then(|pool| {
-            let len = pool.len();
-            if len > 1 {
-                let start = index % len;
-                for offset in 0..len {
-                    if let Some(cand) = pool.pick(start + offset) {
-                        if !exit_guard::is_proxy_host_cooled(cand) {
-                            return Some(cand);
-                        }
-                    }
-                }
-            }
-            pool.pick(index)
+        let chosen = self.proxy_pool.as_ref().and_then(|pool| {
+            pool.next_weighted_filtered(|item| !exit_guard::is_proxy_host_cooled(&item.url))
         })?;
-        let entry = exit_guard::render_country_placeholders(entry_owned, country.as_deref());
-        Some(match &template {
-            Some(tpl) => with_userinfo(&entry, &render_sid(&self.proxy_sid_seed, tpl, index)),
-            None => render_sid(&self.proxy_sid_seed, &entry, index),
-        })
+        let expanded = self.expand_proxy_entry(&chosen.url, index, country.as_deref());
+        Some((expanded, Some(chosen.clone())))
+    }
+
+    /// 本次账号要用的代理：`self.proxy` 优先，否则按平滑加权代理池并发轮询选取。
+    pub fn proxy_for_account(&self, index: usize) -> Option<String> {
+        self.proxy_for_account_with_meta(index).map(|(url, _)| url)
     }
 
     /// 邮箱来源描述（CLI 打印用）。
@@ -1015,7 +1018,27 @@ pub async fn register_once_reported(
                 attempt_cfg.fp_country = Some(picked);
             }
         }
-        attempt_cfg.proxy = attempt_cfg.proxy_for_account(attempt_cfg.account_index);
+        let selected_pool_item = match attempt_cfg.proxy_for_account_with_meta(attempt_cfg.account_index) {
+            Some((url, meta)) => {
+                attempt_cfg.proxy = Some(url);
+                meta
+            }
+            None => {
+                attempt_cfg.proxy = None;
+                None
+            }
+        };
+        if let Some(item) = selected_pool_item.as_ref() {
+            let tag = if item.label.is_empty() { item.id.as_str() } else { item.label.as_str() };
+            info!(
+                "[proxy] 账号 #{} 轮次 {}/{} 加权代理池命中节点={} (weight={})",
+                attempt_cfg.account_index + 1,
+                round + 1,
+                REGISTER_WARMUP_SID_ROUNDS,
+                tag,
+                item.clamped_weight()
+            );
+        }
         if let Err(err) = exit_guard::preflight_registration_candidate(&mut attempt_cfg, round).await {
             if exit_guard::is_proxy_auth_or_quota_error(&err) {
                 if let Some(p) = attempt_cfg.proxy.as_deref() {

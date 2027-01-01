@@ -319,9 +319,17 @@ fn derive_dynamic_proxy(
 /// 绑定动态路由后把局部 cfg 恢复为可逐轮派生的原始模板形态（保留 seed/template）。
 /// 注意 `proxy_sid_template` 允许两种合法形态：完整 URL 与仅 userinfo；纯 userinfo
 /// 绝不能覆盖 `cfg.proxy`，否则会丢失代理 `host:port`。
-fn restore_dynamic_source(cfg: &mut super::RegisterConfig, country: &str, index: usize) {
+fn restore_dynamic_source(cfg: &mut super::RegisterConfig, country: &str, _index: usize) {
     if !country.is_empty() {
         cfg.fp_country = Some(country.to_string());
+    }
+    if cfg
+        .proxy_pool
+        .as_ref()
+        .is_some_and(http::ProxyPool::has_sid_placeholder)
+    {
+        cfg.proxy = None;
+        return;
     }
     if cfg.proxy.as_deref().is_some_and(contains_sid) {
         return;
@@ -333,14 +341,6 @@ fn restore_dynamic_source(cfg: &mut super::RegisterConfig, country: &str, index:
             cfg.proxy = Some(strip_userinfo(raw));
         }
         return;
-    }
-    if cfg
-        .proxy_pool
-        .as_ref()
-        .and_then(|p| p.pick(index))
-        .is_some_and(contains_sid)
-    {
-        cfg.proxy = None;
     }
 }
 

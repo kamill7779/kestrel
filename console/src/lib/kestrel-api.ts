@@ -475,9 +475,36 @@ export interface ProxyStatusItem {
   encrypted: boolean
 }
 
+export interface ProxyPoolStatusItem {
+  id: string
+  label: string
+  weight: number
+  share_pct: number
+  enabled: boolean
+  configured: boolean
+  hint: string
+  has_sid: boolean
+  has_country: boolean
+  encrypted: boolean
+  cooled: boolean
+}
+
+export interface ProxyPoolStatus {
+  active: boolean
+  source: 'settings' | 'env' | 'none' | string
+  total_count: number
+  enabled_count: number
+  total_weight: number
+  has_sid: boolean
+  has_country: boolean
+  items: ProxyPoolStatusItem[]
+}
+
 export interface ConfigResponse {
   settings: Record<string, unknown>
   proxy_status?: {
+    mode?: 'pool' | 'single' | 'none' | string
+    pool?: ProxyPoolStatus
     main: ProxyStatusItem
     sid_template: ProxyStatusItem
     sms: ProxyStatusItem
@@ -1129,19 +1156,28 @@ export const kestrelApi = {
       method: 'PUT',
       body: JSON.stringify({ settings, clear_proxy_keys }),
     }),
-  testProxy: (proxy_url?: string) =>
-    request<{
+  testProxy: (opts?: string | { proxy_url?: string; pool_item_id?: string }) => {
+    const body =
+      typeof opts === 'string'
+        ? { proxy_url: opts || undefined }
+        : {
+            proxy_url: opts?.proxy_url || undefined,
+            pool_item_id: opts?.pool_item_id || undefined,
+          }
+    return request<{
       ok: boolean
+      mode?: string
       egress_ip: string
       loc: string
       requested_country?: string
       hint: string
       has_sid: boolean
       has_country?: boolean
-    }>(
-      '/api/config/test-proxy',
-      { method: 'POST', body: JSON.stringify({ proxy_url: proxy_url || undefined }) }
-    ),
+      pool_item_id?: string
+      pool_item_label?: string
+      pool_item_weight?: number
+    }>('/api/config/test-proxy', { method: 'POST', body: JSON.stringify(body) })
+  },
   startTask: (payload: StartTaskPayload) =>
     request<StartTaskResponse>('/api/tasks/start', {
       method: 'POST',
