@@ -31,8 +31,12 @@ make dev-console
 - **新增邮箱来源**：参考 `src/flow/mailbox.rs`、`src/flow/imap.rs` 与 `src/flow/cloudflare_temp.rs` 的统一取码契约。
 - **新增环境变量**：必须通过 `crate::env_compat` 读取（前缀 `KESTREL_*`），并同步更新 `.env.example` 与 `docker-compose.yml`。
 
-## 提交与 PR 规范
+## 分支模型与提交 / PR 规范
 
+- **分支工作流（Develop-First）**：
+  - `main`：稳定发布分支，受 GitHub Ruleset 保护（禁止直接推送、强制全部 CI 通过，且仅允许从 `develop` / `release/*` / `hotfix/*` 发起 PR 合并）。
+  - `develop`：日常集成分支，所有功能开发与缺陷修复先基于 `develop` 拉出特性分支（如 `feat/*`、`fix/*`），向 `develop` 提交 PR 并通过全量 CI。
+  - 验证通过后，由维护者发起 `develop -> main` 的 PR 合并，再打 `vX.Y.Z` Tag 触发正式发布。
 - Commit Message 遵循 [Conventional Commits](https://www.conventionalcommits.org/)（如 `feat(console): ...`、`fix(flow): ...`、`docs: ...`）。
 - 参与社区讨论与协作请遵守 [行为准则（Code of Conduct）](CODE_OF_CONDUCT.md)。
 - 提交前务必确认：
