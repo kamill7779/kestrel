@@ -2,15 +2,39 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
-    branches: [main]
+    branches: [main, develop]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  pr-branch-guard:
+    name: Branch Policy (main PR must come from develop)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce develop-first merge policy for main
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$BASE_REF" = "main" ]; then
+            case "$HEAD_REF" in
+              develop|release/*|hotfix/*)
+                echo "OK: PR into main from allowed branch '$HEAD_REF'."
+                ;;
+              *)
+                echo "::error::PRs targeting 'main' must come from 'develop' (or 'release/*' / 'hotfix/*'), got '$HEAD_REF'. Please merge into 'develop' first and verify CI passes."
+                exit 1
+                ;;
+            esac
+          else
+            echo "OK: event=$EVENT_NAME base=${BASE_REF:-none} head=${HEAD_REF:-none}"
+          fi
+
   console:
     name: Console (TypeScript & Vite Build)
     runs-on: ubuntu-latest

@@ -595,15 +595,27 @@ impl RegisterConfig {
         exit_guard::pick_random_proxy_country(&self.proxy_countries, exclude)
     }
 
-    /// 展开单个代理条目（替换 `{country}`/`{region}` 与 `{sid}`；仅裸 `host:port` 套用独立 `proxy_sid_template`）。
-    pub fn expand_proxy_entry(&self, raw: &str, index: usize, country: Option<&str>) -> String {
+    /// 展开单个代理条目（替换 `{country}`/`{region}` 与 `{sid}`）。
+    ///
+    /// * `from_pool = false`（单主代理 `self.proxy`）：仅当条目不含 `{sid}` 且是裸 `host:port`（不含 `@`）时套用 `proxy_sid_template`，保留显式凭据优先；
+    /// * `from_pool = true`（代理池条目）：若条目自身含 `{sid}` 则就地替换其自有模板；不含 `{sid}` 且显式配置了 `proxy_sid_template` 时注入模板 userinfo（兼容 `PROXY_FILE + PROXY_SID_TEMPLATE`）。
+    pub fn expand_proxy_entry(
+        &self,
+        raw: &str,
+        index: usize,
+        country: Option<&str>,
+        from_pool: bool,
+    ) -> String {
         let template = self
             .proxy_sid_template
             .as_ref()
             .map(|t| exit_guard::render_country_placeholders(t, country));
         let rendered = exit_guard::render_country_placeholders(raw.trim(), country);
         match &template {
-            Some(tpl) if !contains_sid_placeholder(&rendered) && !rendered.contains('@') => {
+            Some(tpl)
+                if !contains_sid_placeholder(&rendered)
+                    && (from_pool || !rendered.contains('@')) =>
+            {
                 with_userinfo(&rendered, &render_sid(&self.proxy_sid_seed, tpl, index))
             }
             _ => render_sid(&self.proxy_sid_seed, &rendered, index),
@@ -632,13 +644,13 @@ impl RegisterConfig {
             });
         if let Some(raw) = &self.proxy {
             if !raw.trim().is_empty() {
-                return Some((self.expand_proxy_entry(raw, index, country.as_deref()), None));
+                return Some((self.expand_proxy_entry(raw, index, country.as_deref(), false), None));
             }
         }
         let chosen = self.proxy_pool.as_ref().and_then(|pool| {
             pool.next_weighted_filtered(|item| !exit_guard::is_proxy_host_cooled(&item.url))
         })?;
-        let expanded = self.expand_proxy_entry(&chosen.url, index, country.as_deref());
+        let expanded = self.expand_proxy_entry(&chosen.url, index, country.as_deref(), true);
         Some((expanded, Some(chosen.clone())))
     }
 
